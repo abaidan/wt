@@ -459,7 +459,8 @@ All optional, all environment variables.
 | `WT_NO_PR` | unset | Set to `1` to skip pull request lookups in the `wt list` / `wt rm` pickers. |
 | `NO_COLOR` | unset | Set to anything to turn off colour in the pickers. |
 | `WT_KEEP_TABS` | unset | Set to `1` to leave a removed worktree's iTerm2 tabs open. |
-| `WT_NO_TAB_TITLE` | unset | Set to `1` to keep `PR #<n>` out of the tab title. |
+| `WT_NO_TAB_TITLE` | unset | Set to `1` to keep `PR #<n>` out of the tab title. It is left out anyway once [rich tabs](#rich-tabs) show `user.wt_pr`. |
+| `WT_NO_BROWSER` | unset | Set to `1` to leave the Claude Code workgroup's browser alone (see [rich tabs](#rich-tabs)). |
 | `WT_NO_TAB_VARS` | unset | Set to `1` to leave out the `user.wt_item` and `user.wt_pr` variables that [rich tabs](#rich-tabs) show. |
 | `WT_NO_STATE` | unset | Set to `1` to stop recording what each `claude` that `wt` starts is doing (see [Session state](#session-state)). |
 | `WT_ORCHESTRATOR_CLAUDE_ARGS` | `--permission-mode default --model sonnet` | Arguments for the orchestrator's `claude`. |
@@ -548,6 +549,23 @@ sequence to the tab, so nothing waits on iTerm2's API. Older iTerm2 versions
 ignore them.
 
 Worktrees made before this release name their item by its number alone.
+
+**The title gives way.** Once the default profile's rich tab content has a
+line with `user.wt_pr` in it, `wt` stops putting `PR #<n>` in the title: the
+pull request is in the tab already, and the title goes back to Claude's own
+topic and spinner. It is checked whenever `wt` opens a tab, so it follows
+your settings from the next one.
+
+**The workgroup's browser follows along.** iTerm2's Claude Code integration
+can add a browser to the Claude Code workgroup (an optional step in its
+setup). When it has one, `wt` sends it to the pull request, or to the issue
+or ticket while there is none, when Claude starts or resumes and again when
+the pull request first turns up, so it is on screen before you ask Claude
+anything. Claude can still send it elsewhere. Without a browser peer this
+does nothing; `WT_NO_BROWSER=1` turns it off.
+
+Tab groups, which iTerm2 3.7 also added, can only be made through its Python
+API, so `wt` leaves them to you.
 
 ### Session state
 

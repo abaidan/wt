@@ -69,7 +69,10 @@
 #   WT_NO_TAB_VARS   If set to "1", don't set the user.wt_item and user.wt_pr
 #                    iTerm2 variables that rich tabs can show
 #   WT_NO_TAB_TITLE  If set to "1", don't put the pull request number in the
-#                    tab title of a claude that `wt` starts
+#                    tab title of a claude that `wt` starts. Off by itself
+#                    once the default profile's rich tabs show user.wt_pr
+#   WT_NO_BROWSER    If set to "1", don't send the Claude Code workgroup's
+#                    browser to the issue or pull request
 #   WT_NO_STATE      If set to "1", don't record what the claude sessions `wt`
 #                    starts are doing (used by `wt status` and the orchestrator)
 #   WT_ORCHESTRATOR_PROMPT_FILE
@@ -488,10 +491,16 @@ claude_settings() {
   {
     # The tab's title and its rich tab lines (see cmd_tab_title). The title
     # setting is baked into the command, since a hook sees the environment
-    # of the shell claude was started from, not of this `wt`.
-    if [[ "${WT_NO_TAB_TITLE:-0}" != "1" || "${WT_NO_TAB_VARS:-0}" != "1" ]]; then
+    # of the shell claude was started from, not of this `wt`. Once the tabs
+    # show the pull request on a line of their own, the title is left to
+    # claude.
+    local no_title="${WT_NO_TAB_TITLE:-0}"
+    if [[ "$no_title" != "1" && "${WT_NO_TAB_VARS:-0}" != "1" ]] && rich_tabs_show_pr; then
+      no_title=1
+    fi
+    if [[ "$no_title" != "1" || "${WT_NO_TAB_VARS:-0}" != "1" ]]; then
       local env=""
-      [[ "${WT_NO_TAB_TITLE:-0}" != "1" ]] || env="WT_NO_TAB_TITLE=1 "
+      [[ "$no_title" != "1" ]] || env="WT_NO_TAB_TITLE=1 "
       [[ "${WT_NO_TAB_VARS:-0}" != "1" ]] || env="${env}WT_NO_TAB_VARS=1 "
       echo "PostToolUse${T}Bash${T}0${T}$env$wt __tab-title created"
       echo "SessionStart${T}${T}0${T}$env$wt __tab-title idle"
@@ -513,6 +522,30 @@ claude_settings() {
     fi
   } | write_hooks_settings "$file" || return 1
   echo "$file"
+}
+
+# True when iTerm2's default profile, which the tabs `wt` opens use, shows
+# rich tab content with a line naming user.wt_pr: then the pull request is
+# in the tab already, and putting it in the title as well only fights claude
+# for it. Read from iTerm2's settings as saved, so a change made in Settings
+# counts from the next tab `wt` opens.
+WT_RICH_TABS_PL='
+use JSON::PP;
+my ($guid, $json) = (shift, do { local $/; <STDIN> });
+my $profiles = eval { decode_json($json) } || [];
+for my $p (@$profiles) {
+  next unless ($p->{Guid} // "") eq $guid;
+  exit 1 unless $p->{"Show Rich Tab Content"};
+  exit(JSON::PP->new->canonical->encode($p->{"Tab Content Lines"} // []) =~ /wt_pr/ ? 0 : 1);
+}
+exit 1;
+'
+rich_tabs_show_pr() {
+  local guid
+  guid=$(defaults read com.googlecode.iterm2 "Default Bookmark Guid" 2>/dev/null) || return 1
+  defaults export com.googlecode.iterm2 - 2>/dev/null \
+    | plutil -extract "New Bookmarks" json -o - - 2>/dev/null \
+    | perl -e "$WT_RICH_TABS_PL" "$guid"
 }
 
 # The terminal the hook's claude is drawing on. Hooks get a pipe for stdin and
@@ -540,15 +573,29 @@ tab_vars_osc() {
   printf '\033]1337;SetUserVar=%s=%s\007' "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')"
 }
 
-# The label of the pull request numbered $1 of the repo here, as the pickers
-# show it, with "PR " in front: "PR #301 open, checks passing". Nothing when
-# GitHub cannot say.
+# The pull request numbered $1 of the repo here as "<label><TAB><url>", its
+# label as the pickers show it with "PR " in front: "PR #301 open, checks
+# passing". Nothing when GitHub cannot say.
 pr_tab_label() {
-  local label
-  label=$(gh pr view "$1" \
-            --json number,headRefName,state,isDraft,reviewDecision,statusCheckRollup \
-            --jq "[.] | $PR_LABEL_JQ" 2>/dev/null | cut -f2) || return 0
-  [[ -z "$label" ]] || printf 'PR %s' "$label"
+  local line
+  line=$(gh pr view "$1" \
+           --json number,url,headRefName,state,isDraft,reviewDecision,statusCheckRollup \
+           --jq ".url as \$u | [.] | ($PR_LABEL_JQ) + \"\\t\" + \$u" 2>/dev/null) || return 0
+  [[ -z "$line" ]] || printf 'PR %s' "$(printf '%s' "$line" | cut -f2-)"
+}
+
+# Point the browser of the Claude Code workgroup the hook's session is in at
+# $1, as iTerm2 3.7.10's Claude Code integration does when Claude asks it to:
+# its browser peer, named Browser, follows \(user.browserURL). Does nothing
+# without one - a workgroup set up before that release, or browser setup
+# skipped - and nothing outside iTerm2.
+show_in_workgroup_browser() {
+  local url="$1" it2
+  [[ -n "$url" && -n "${ITERM_SESSION_ID:-}" ]] || return 0
+  it2=$(it2_bin) || return 0
+  perl -e 'alarm shift; exec @ARGV or exit 1' 5 \
+    "$it2" session set-var --session "${ITERM_SESSION_ID#*:}" \
+      --peer-name Browser user.browserURL "$url" >/dev/null 2>&1 || true
 }
 
 # `wt __tab-title created|idle`, run by the hooks from claude_settings with
@@ -564,6 +611,10 @@ pr_tab_label() {
 # worktree is for, from record_item) and user.wt_pr (its pull request and the
 # state of it), which stay put until set again. open_worktree sets them when
 # it opens the tab; this keeps them current. WT_NO_TAB_VARS leaves them alone.
+#
+# When claude starts or resumes, and when its pull request first turns up,
+# the workgroup's browser, if it has one, is sent to the pull request, or
+# failing that to the issue or ticket. WT_NO_BROWSER leaves it alone.
 #
 # The number is kept in the worktree's own git directory, which goes when the
 # worktree does. A `gh pr create` looks it up straight away; otherwise it is
@@ -584,7 +635,7 @@ cmd_tab_title() {
   [[ "${WT_NO_TAB_VARS:-0}" != "1" ]] || vars=0
 
   local cache="$gitdir/wt-pr" checked="$gitdir/wt-pr-checked"
-  local label_file="$gitdir/wt-pr-label"
+  local label_file="$gitdir/wt-pr-label" url_file="$gitdir/wt-pr-url"
   local pr=""
   if [[ -f "$cache" ]]; then
     pr=$(cat "$cache" 2>/dev/null || true)
@@ -602,12 +653,23 @@ cmd_tab_title() {
     lookup=0
   fi
 
+  local browse=0
+  if [[ "${WT_NO_BROWSER:-0}" != "1" && -n "${ITERM_SESSION_ID:-}" ]]; then
+    browse=1
+  fi
+  local start=0
+  [[ ! "$payload" =~ \"source\"[[:space:]]*:[[:space:]]*\"(startup|resume)\" ]] || start=$browse
+
   # The pull request's state goes stale as checks finish and reviews land.
+  # Its URL is asked for with it, for a number cached before the URL was.
   local relabel=0
-  if (( vars )) && [[ "$event" == "idle" && -n "$pr" && "${WT_NO_PR:-0}" != "1" ]] \
-     && [[ -z "$(find "$label_file" -mmin -5 2>/dev/null)" ]] \
+  if [[ "$event" == "idle" && -n "$pr" && "${WT_NO_PR:-0}" != "1" ]] \
      && command -v gh >/dev/null 2>&1; then
-    relabel=1
+    if (( vars )) && [[ -z "$(find "$label_file" -mmin -5 2>/dev/null)" ]]; then
+      relabel=1
+    elif (( start )) && [[ ! -s "$url_file" ]]; then
+      relabel=1
+    fi
   fi
 
   # With nothing cached and nothing to look up, there is still one case worth
@@ -617,31 +679,41 @@ cmd_tab_title() {
   if [[ -z "$pr" && "$lookup" == 0 ]]; then
     if [[ "$event" == "idle" && -n "$(find "$checked" -mmin -1 2>/dev/null)" ]]; then
       wait_for_cache=1
-    elif (( ! vars )); then
+    elif (( ! vars && ! start )); then
       return 0
     fi
   fi
 
-  local item=""
+  local item="" item_url=""
   (( ! vars )) || item=$(item_line "$gitdir")
+  if (( browse )) && [[ -f "$gitdir/wt-item" ]]; then
+    item_url=$(head -1 "$gitdir/wt-item" 2>/dev/null || true)
+  fi
 
   (
     if (( lookup )); then
       touch "$checked" 2>/dev/null || true
-      found=$(gh pr view --json number -q .number 2>/dev/null || true)
-      if [[ "$found" =~ ^[0-9]+$ ]]; then
-        pr="$found"
+      found=$(gh pr view --json number,url -q '"\(.number)\t\(.url)"' 2>/dev/null || true)
+      if [[ "${found%%$'\t'*}" =~ ^[0-9]+$ ]]; then
+        [[ "${found%%$'\t'*}" == "$pr" ]] || start=$browse
+        pr="${found%%$'\t'*}"
         printf '%s\n' "$pr" > "$cache" 2>/dev/null || true
+        printf '%s\n' "${found#*$'\t'}" > "$url_file" 2>/dev/null || true
         relabel=$vars
       fi
     fi
     if (( relabel )); then
-      label=$(pr_tab_label "$pr")
-      if [[ -n "$label" ]]; then
-        printf '%s\n' "$label" > "$label_file" 2>/dev/null || true
+      line=$(pr_tab_label "$pr")
+      if [[ -n "$line" ]]; then
+        printf '%s\n' "${line%%$'\t'*}" > "$label_file" 2>/dev/null || true
+        printf '%s\n' "${line#*$'\t'}" > "$url_file" 2>/dev/null || true
       else
         touch "$label_file" 2>/dev/null || true
       fi
+    fi
+    if (( start )); then
+      pr_url=$(cat "$url_file" 2>/dev/null || true)
+      show_in_workgroup_browser "${pr_url:-$item_url}"
     fi
     [[ "$event" == "idle" ]] || exit 0
     sleep 1
@@ -3805,6 +3877,8 @@ Env vars:
   WT_NO_TAB_TITLE  Set to "1" to keep "PR #<n>" out of the tab title
   WT_NO_TAB_VARS   Set to "1" to leave out the user.wt_item and user.wt_pr
                    variables that iTerm2's rich tabs can show
+  WT_NO_BROWSER    Set to "1" to leave the Claude Code workgroup's browser
+                   alone
   WT_NO_STATE      Set to "1" to stop recording what each claude is doing
   WT_ORCHESTRATOR_PROMPT_FILE
                    File replacing the orchestrator's built-in prompt
