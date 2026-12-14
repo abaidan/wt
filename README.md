@@ -460,6 +460,7 @@ All optional, all environment variables.
 | `NO_COLOR` | unset | Set to anything to turn off colour in the pickers. |
 | `WT_KEEP_TABS` | unset | Set to `1` to leave a removed worktree's iTerm2 tabs open. |
 | `WT_NO_TAB_TITLE` | unset | Set to `1` to keep `PR #<n>` out of the tab title. |
+| `WT_NO_TAB_VARS` | unset | Set to `1` to leave out the `user.wt_item` and `user.wt_pr` variables that [rich tabs](#rich-tabs) show. |
 | `WT_NO_STATE` | unset | Set to `1` to stop recording what each `claude` that `wt` starts is doing (see [Session state](#session-state)). |
 | `WT_ORCHESTRATOR_CLAUDE_ARGS` | `--permission-mode default --model sonnet` | Arguments for the orchestrator's `claude`. |
 | `WT_ORCHESTRATOR_PROMPT_FILE` | unset | A file to use as the orchestrator's prompt instead of the built-in one. |
@@ -505,6 +506,48 @@ one. The number is kept in the worktree's git directory and goes with it.
 
 Only a `claude` that `wt` started gets this. It needs `gh`, and it does nothing
 when `WT_NO_PR` or `WT_NO_TAB_TITLE` is set.
+
+### Rich tabs
+
+iTerm2 3.7.10 can show several lines in each tab instead of only a title:
+the directory, the running job, and what Claude is doing. `wt` adds two lines
+of its own, as iTerm2 session variables on every tab it opens:
+
+| Variable | Example |
+|---|---|
+| `user.wt_item` | `#1234 Add a retry to the upload queue`, `SRE-1234 Rotate the keys`, `PR #1240 Cache the summary` |
+| `user.wt_pr` | `PR #1240 open, approved, checks passing`, `PR #1201 merged` |
+
+```
+╭──────────────────────────────────────────╮
+│ 1234-add-a-retry-to-the-upload-queue     │
+│ #1234 Add a retry to the upload queue    │
+│ PR #1240 open, checks failing            │
+│ ● waiting  Bash: npm test                │
+╰──────────────────────────────────────────╯
+```
+
+To show them, turn on **Settings › Profiles › Window › Show rich tab
+content**, click **Rich Tab Content…**, and add two custom lines:
+
+```
+\(user.wt_item)
+\(user.wt_pr)
+```
+
+Tick the line option that lets the lines after an empty line take its place,
+so tabs `wt` did not open lose nothing. Tabs on the left read best, and the
+vertical tab bar's search field matches these lines too: type `1234`,
+`SRE-1234` or `checks failing` to find a tab.
+
+Unlike the title, Claude never draws over these. The item line is set when `wt`
+opens the tab; the pull request line comes from the same hooks as the title,
+and its state (checks, review, merged) is asked of GitHub again at most every
+five minutes, when Claude finishes a turn. Both are written as an escape
+sequence to the tab, so nothing waits on iTerm2's API. Older iTerm2 versions
+ignore them.
+
+Worktrees made before this release name their item by its number alone.
 
 ### Session state
 

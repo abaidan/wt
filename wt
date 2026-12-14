@@ -66,6 +66,8 @@
 #   NO_COLOR         If set, don't colour the pickers
 #   WT_KEEP_TABS     If set to "1", don't close the iTerm2 tabs of a removed
 #                    worktree
+#   WT_NO_TAB_VARS   If set to "1", don't set the user.wt_item and user.wt_pr
+#                    iTerm2 variables that rich tabs can show
 #   WT_NO_TAB_TITLE  If set to "1", don't put the pull request number in the
 #                    tab title of a claude that `wt` starts
 #   WT_NO_STATE      If set to "1", don't record what the claude sessions `wt`
@@ -162,12 +164,16 @@ applescript_escape() {
 # $3, if given, is typed into the running program afterwards WITHOUT a newline,
 # so it sits in the prompt box until the user presses enter themselves.
 # $4 is the tag the tab is found by later (see below), its directory unless
-# given.
+# given. $5 and $6 are what the tab is for ("#1234 Add a retry...") and its
+# pull request ("PR #301 open, checks passing"), for rich tabs (see
+# tab_vars_osc).
 open_iterm_tab() {
   local dir="$1"
   local cmd="${2:-}"
   local prefill="${3:-}"
   local tag="${4:-$1}"
+  local item="${5:-}"
+  local pr="${6:-}"
   local full_cmd; full_cmd="cd $(printf '%q' "$dir")"
   if [[ -n "$cmd" ]]; then
     full_cmd="$full_cmd && $cmd"
@@ -206,6 +212,8 @@ tell application "iTerm2"
   set theSession to current session of theWindow
   tell theSession
     set variable named "user.wt_worktree" to "$(applescript_escape "$tag")"
+    set variable named "user.wt_item" to "$(applescript_escape "$item")"
+    set variable named "user.wt_pr" to "$(applescript_escape "$pr")"
     write text "$full_cmd"
 $prefill_script
   end tell
@@ -464,8 +472,9 @@ write_hooks_settings() {
 # Hooks that `wt` passes to the claude it starts, written to a settings file
 # for `claude --settings` so nothing has to be added to the user's own Claude
 # Code configuration. They call back into this script: cmd_tab_title puts the
-# worktree's pull request number in the tab title. Prints the file's path, or
-# fails when the file cannot be written.
+# worktree's pull request number in the tab title, and what the tab is for and
+# its pull request's state in the tab's rich tab lines. Prints the file's path,
+# or fails when the file cannot be written.
 #
 # The file keeps its old name: claude sessions already running were started
 # with it, and read it again.
@@ -477,10 +486,16 @@ claude_settings() {
   local T=$'\t'
 
   {
-    if [[ "${WT_NO_TAB_TITLE:-0}" != "1" ]]; then
-      echo "PostToolUse${T}Bash${T}0${T}$wt __tab-title created"
-      echo "SessionStart${T}${T}0${T}$wt __tab-title idle"
-      echo "Stop${T}${T}0${T}$wt __tab-title idle"
+    # The tab's title and its rich tab lines (see cmd_tab_title). The title
+    # setting is baked into the command, since a hook sees the environment
+    # of the shell claude was started from, not of this `wt`.
+    if [[ "${WT_NO_TAB_TITLE:-0}" != "1" || "${WT_NO_TAB_VARS:-0}" != "1" ]]; then
+      local env=""
+      [[ "${WT_NO_TAB_TITLE:-0}" != "1" ]] || env="WT_NO_TAB_TITLE=1 "
+      [[ "${WT_NO_TAB_VARS:-0}" != "1" ]] || env="${env}WT_NO_TAB_VARS=1 "
+      echo "PostToolUse${T}Bash${T}0${T}$env$wt __tab-title created"
+      echo "SessionStart${T}${T}0${T}$env$wt __tab-title idle"
+      echo "Stop${T}${T}0${T}$env$wt __tab-title idle"
     fi
     # What each session is doing, for `wt status` and the orchestrator (see
     # cmd_hook). Only PostToolUse is async: it fires after every tool, and the
@@ -516,6 +531,26 @@ hook_tty() {
   return 1
 }
 
+# The escape sequence that sets iTerm2 user variable "user.$1" to $2 in the
+# session it is written to: invisible, instant, and with no API to ask, so a
+# hook can afford it on every turn. iTerm2's rich tabs (3.7.10) show such
+# variables as lines of their own, \(user.wt_item) and \(user.wt_pr), which -
+# unlike the title - claude never draws over.
+tab_vars_osc() {
+  printf '\033]1337;SetUserVar=%s=%s\007' "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')"
+}
+
+# The label of the pull request numbered $1 of the repo here, as the pickers
+# show it, with "PR " in front: "PR #301 open, checks passing". Nothing when
+# GitHub cannot say.
+pr_tab_label() {
+  local label
+  label=$(gh pr view "$1" \
+            --json number,headRefName,state,isDraft,reviewDecision,statusCheckRollup \
+            --jq "[.] | $PR_LABEL_JQ" 2>/dev/null | cut -f2) || return 0
+  [[ -z "$label" ]] || printf 'PR %s' "$label"
+}
+
 # `wt __tab-title created|idle`, run by the hooks from claude_settings with
 # the hook's JSON on stdin.
 #
@@ -523,13 +558,19 @@ hook_tty() {
 # works), and iTerm2 has no way to pin a title against that - the last escape
 # sequence wins. So the PR title is re-asserted whenever claude goes idle, a
 # moment after it has drawn its own: it shows between turns and gives way to
-# the spinner during one.
+# the spinner during one. WT_NO_TAB_TITLE leaves the title alone.
+#
+# Rich tabs need no such fight: the same moment sets user.wt_item (what the
+# worktree is for, from record_item) and user.wt_pr (its pull request and the
+# state of it), which stay put until set again. open_worktree sets them when
+# it opens the tab; this keeps them current. WT_NO_TAB_VARS leaves them alone.
 #
 # The number is kept in the worktree's own git directory, which goes when the
 # worktree does. A `gh pr create` looks it up straight away; otherwise it is
 # asked of GitHub at most every ten minutes, which also catches a PR opened
-# from the web, or one that existed before the tab did. Everything slow runs
-# detached, so claude never waits on the network for a title.
+# from the web, or one that existed before the tab did. Its state - checks,
+# review, merged - is asked again at most every five minutes, when claude goes
+# idle. Everything slow runs detached, so claude never waits on the network.
 cmd_tab_title() {
   local event="${1:-idle}"
   local payload; payload=$(cat)
@@ -538,7 +579,12 @@ cmd_tab_title() {
   local tty; tty=$(hook_tty) || return 0
   [[ -w "$tty" ]] || return 0
 
+  local title=1 vars=1
+  [[ "${WT_NO_TAB_TITLE:-0}" != "1" ]] || title=0
+  [[ "${WT_NO_TAB_VARS:-0}" != "1" ]] || vars=0
+
   local cache="$gitdir/wt-pr" checked="$gitdir/wt-pr-checked"
+  local label_file="$gitdir/wt-pr-label"
   local pr=""
   if [[ -f "$cache" ]]; then
     pr=$(cat "$cache" 2>/dev/null || true)
@@ -555,14 +601,29 @@ cmd_tab_title() {
   if (( lookup )) && ! command -v gh >/dev/null 2>&1; then
     lookup=0
   fi
+
+  # The pull request's state goes stale as checks finish and reviews land.
+  local relabel=0
+  if (( vars )) && [[ "$event" == "idle" && -n "$pr" && "${WT_NO_PR:-0}" != "1" ]] \
+     && [[ -z "$(find "$label_file" -mmin -5 2>/dev/null)" ]] \
+     && command -v gh >/dev/null 2>&1; then
+    relabel=1
+  fi
+
   # With nothing cached and nothing to look up, there is still one case worth
   # waiting for: a `gh pr create` at the very end of this turn, whose lookup
   # may not have finished by the time claude goes idle.
   local wait_for_cache=0
   if [[ -z "$pr" && "$lookup" == 0 ]]; then
-    [[ "$event" == "idle" && -n "$(find "$checked" -mmin -1 2>/dev/null)" ]] || return 0
-    wait_for_cache=1
+    if [[ "$event" == "idle" && -n "$(find "$checked" -mmin -1 2>/dev/null)" ]]; then
+      wait_for_cache=1
+    elif (( ! vars )); then
+      return 0
+    fi
   fi
+
+  local item=""
+  (( ! vars )) || item=$(item_line "$gitdir")
 
   (
     if (( lookup )); then
@@ -571,6 +632,15 @@ cmd_tab_title() {
       if [[ "$found" =~ ^[0-9]+$ ]]; then
         pr="$found"
         printf '%s\n' "$pr" > "$cache" 2>/dev/null || true
+        relabel=$vars
+      fi
+    fi
+    if (( relabel )); then
+      label=$(pr_tab_label "$pr")
+      if [[ -n "$label" ]]; then
+        printf '%s\n' "$label" > "$label_file" 2>/dev/null || true
+      else
+        touch "$label_file" 2>/dev/null || true
       fi
     fi
     [[ "$event" == "idle" ]] || exit 0
@@ -581,9 +651,16 @@ cmd_tab_title() {
       [[ -n "$pr" ]] || sleep 1
       tries=$((tries + 1))
     done
-    if [[ -n "$pr" ]]; then
-      printf '\033]1;PR #%s\007' "$pr" > "$tty" 2>/dev/null || true
+    out=""
+    if (( title )) && [[ -n "$pr" ]]; then
+      out=$(printf '\033]1;PR #%s\007' "$pr")
     fi
+    if (( vars )); then
+      label=$(cat "$label_file" 2>/dev/null || true)
+      [[ -n "$label" || -z "$pr" ]] || label="PR #$pr"
+      out="$out$(tab_vars_osc wt_item "$item")$(tab_vars_osc wt_pr "$label")"
+    fi
+    [[ -z "$out" ]] || printf '%s' "$out" > "$tty" 2>/dev/null || true
   ) </dev/null >/dev/null 2>&1 &
   return 0
 }
@@ -768,13 +845,14 @@ cmd_hook() {
 }
 
 # Open a worktree in a new tab. For a worktree created just now, pass the
-# prompt template ($2) and the URL of the issue, pull request or ticket it is
-# for ($3): its claude gets the prompt typed into the prompt box, left unsent.
+# prompt template ($2), the URL of the issue, pull request or ticket it is
+# for ($3) and a line naming it ($4, "#1234 Add a retry..."): its claude gets
+# the prompt typed into the prompt box, left unsent.
 # Reopening an existing worktree never prefills, because that session has its
 # own history and the link would only be in the way - and if a tab is already
 # sitting in it, that tab is brought forward instead of opening another.
 open_worktree() {
-  local wt_path="$1" template="${2:-}" url="${3:-}"
+  local wt_path="$1" template="${2:-}" url="${3:-}" label="${4:-}"
 
   # Said here rather than left to the tab, whose `cd` would fail and leave a
   # shell that takes claude's prompt as a command. Callers in the picker run
@@ -792,16 +870,42 @@ open_worktree() {
     echo "Prefilling claude's prompt (press enter to send it):"
     echo "  $prompt"
   fi
-  [[ -z "$url" ]] || record_item "$wt_path" "$url"
+  [[ -z "$url" ]] || record_item "$wt_path" "$url" "$label"
 
-  open_iterm_tab "$wt_path" "$(claude_cmd)" "$prompt"
+  local gitdir item="" pr=""
+  if gitdir=$(git -C "$wt_path" rev-parse --absolute-git-dir 2>/dev/null); then
+    item=$(item_line "$gitdir")
+    pr=$(cat "$gitdir/wt-pr-label" 2>/dev/null || true)
+  fi
+  open_iterm_tab "$wt_path" "$(claude_cmd)" "$prompt" "" "$item" "$pr"
 }
 
 # Remember which issue, pull request or ticket a worktree was made for, in its
-# own git directory, where it goes when the worktree does.
+# own git directory, where it goes when the worktree does: its URL on the
+# first line, which is all that older readers look at, and the line naming it
+# ($3) on the second.
 record_item() {
   local gitdir; gitdir=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 0
-  printf '%s\n' "$2" > "$gitdir/wt-item" 2>/dev/null || true
+  printf '%s\n%s\n' "$2" "${3:-}" > "$gitdir/wt-item" 2>/dev/null || true
+}
+
+# The line naming what the worktree with git directory $1 is for, from
+# record_item: "#1234 Add a retry...", "SRE-1234 ...", "PR #1240 ...". For a
+# worktree recorded before the name was, it is worked out from the URL alone;
+# nothing for one with no record.
+item_line() {
+  local f="$1/wt-item" url="" name=""
+  [[ -f "$f" ]] || return 0
+  { IFS= read -r url; IFS= read -r name; } < "$f" 2>/dev/null || true
+  if [[ -n "$name" ]]; then
+    printf '%s' "$name"
+    return 0
+  fi
+  case "$url" in
+    */pull/[0-9]*)   url="${url##*/pull/}"; printf 'PR #%s' "${url%%[!0-9]*}" ;;
+    */issues/[0-9]*) url="${url##*/issues/}"; printf '#%s' "${url%%[!0-9]*}" ;;
+    */browse/?*)     printf '%s' "${url##*/browse/}" ;;
+  esac
 }
 
 require_gh() {
@@ -1420,7 +1524,7 @@ new_pr_worktree() {
       || die "could not create the worktree at $wt_path"
   fi
 
-  open_worktree "$wt_path" "$WT_PR_PROMPT_TEMPLATE" "$url"
+  open_worktree "$wt_path" "$WT_PR_PROMPT_TEMPLATE" "$url" "PR #$num $title"
 }
 
 # For a GitHub issue or pull request URL ($1), print "issue <n>" or "pr <n>";
@@ -1638,7 +1742,12 @@ cmd_new() {
     fi
   fi
 
-  open_worktree "$wt_path" "$template" "$url"
+  local label=""
+  if [[ -n "$id" ]]; then
+    label="$id $title"
+    [[ ! "$id" =~ ^[0-9]+$ ]] || label="#$label"
+  fi
+  open_worktree "$wt_path" "$template" "$url" "$label"
 }
 
 # Pick one worktree (the main working tree included) and open it in a new tab.
@@ -2490,7 +2599,7 @@ cmd_orchestrator() {
   cmd="$cmd --settings settings.json --append-system-prompt \"\$(cat prompt.md)\""
   cmd="$cmd -n 'wt orchestrator' 'Start: show the board, then watch.'"
   echo "Opening the orchestrator"
-  open_iterm_tab "$dir" "$cmd" "" orchestrator
+  open_iterm_tab "$dir" "$cmd" "" orchestrator "wt orchestrator"
 }
 
 # `wt status [--json] [--no-pr]`: every worktree across all repos, with its
@@ -3694,6 +3803,8 @@ Env vars:
   NO_COLOR         Set to anything to turn off colour in the pickers
   WT_KEEP_TABS     Set to "1" to leave a removed worktree's iTerm2 tabs open
   WT_NO_TAB_TITLE  Set to "1" to keep "PR #<n>" out of the tab title
+  WT_NO_TAB_VARS   Set to "1" to leave out the user.wt_item and user.wt_pr
+                   variables that iTerm2's rich tabs can show
   WT_NO_STATE      Set to "1" to stop recording what each claude is doing
   WT_ORCHESTRATOR_PROMPT_FILE
                    File replacing the orchestrator's built-in prompt
