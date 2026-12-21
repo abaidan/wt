@@ -2724,12 +2724,20 @@ cmd_status() {
 # Pull request state, cached in WT_PR_INDEX as "<branch><TAB><label>" lines.
 # Asked for per branch rather than by listing the repo's PRs, because a busy
 # repo's most recent hundred PRs are mostly other people's and would miss the
-# one belonging to a worktree branched a fortnight ago. The lookups run in
-# parallel since they are all network latency and nothing else.
+# one belonging to a worktree branched a fortnight ago. The branches go to
+# GitHub's GraphQL API as aliases, WT_PR_CHUNK to a query and up to eight
+# queries at once: a `gh pr list` per branch took a minute and a half on a
+# repo with 368 worktrees.
+#
+# A merged or closed pull request stays that way, so its label is kept on
+# disk (pr_cache_file) and not asked for again - while the branch still points
+# at the commit it pointed at then. A branch name used again, for new work,
+# has moved on, and is asked about afresh.
 #
 # Any failure - no gh, not logged in, no GitHub remote - leaves the index
 # empty on purpose: PR annotations are a nicety and must never break a menu.
 WT_PR_INDEX=""
+WT_PR_CHUNK=50
 pr_index_load() {
   local root="$1"; shift
   WT_PR_INDEX=""
@@ -2738,6 +2746,112 @@ pr_index_load() {
   fi
   command -v gh >/dev/null 2>&1 || return 0
 
+  local origin; origin=$(https_origin "$root")
+  if [[ ! "$origin" =~ ^https://([^/]+)/([^/]+)/([^/]+)$ ]]; then
+    pr_index_load_each "$root" "$@"
+    return 0
+  fi
+  local host="${BASH_REMATCH[1]}" owner="${BASH_REMATCH[2]}" name="${BASH_REMATCH[3]}"
+  local cache; cache=$(pr_cache_file "$host" "$owner" "$name")
+  mkdir -p "${cache%/*}" 2>/dev/null || true
+  local tmp; tmp=$(mktemp -d) || return 0
+
+  echo "Checking pull requests..." >&2
+  local heads; heads=$(git -C "$root" for-each-ref --format='%(refname:short)%09%(objectname)' refs/heads 2>/dev/null || true)
+  WT_PR_INDEX=$(printf '%s\n' "$@" \
+    | WT_HEADS="$heads" WT_CACHE="$cache" WT_TMP="$tmp" WT_HOST="$host" \
+      WT_OWNER="$owner" WT_NAME="$name" WT_CHUNK="$WT_PR_CHUNK" \
+      perl -e "$WT_PR_INDEX_PL" 2>/dev/null || true)
+  rm -rf "$tmp"
+}
+
+# Where the merged and closed pull requests of GitHub repo $2/$3 on host $1
+# are kept: "<branch><TAB><commit><TAB><label>" lines.
+pr_cache_file() {
+  printf '%s/wt/prs/%s/%s/%s.tsv' "${XDG_CACHE_HOME:-$HOME/.cache}" "$1" "$2" "$3"
+}
+
+# The labels of the branches on stdin (see pr_index_load), from the cache
+# where it can say and from GitHub for the rest. The label is the one
+# PR_LABEL_JQ makes, from the checks' rollup rather than every check.
+WT_PR_INDEX_PL='
+use JSON::PP;
+my $json = JSON::PP->new->utf8;
+my ($tmp, $cachef) = @ENV{qw(WT_TMP WT_CACHE)};
+my %head = map { split /\t/, $_, 2 } grep { /\t/ } split /\n/, ($ENV{WT_HEADS} // "");
+my (%cache, %label, @ask, %seen);
+if (open(my $c, "<", $cachef)) {
+  while (<$c>) { chomp; my ($b, $sha, $l) = split /\t/, $_, 3; $cache{$b} = [$sha, $l] if defined $l }
+  close $c;
+}
+while (my $b = <STDIN>) {
+  chomp $b;
+  next if $b eq "" || $b eq "(detached)" || $seen{$b}++;
+  my $c = $cache{$b};
+  if ($c && defined $head{$b} && $c->[0] eq $head{$b}) { $label{$b} = $c->[1] }
+  else { push @ask, $b }
+}
+my $q = sub { (my $s = shift) =~ s/(["\\])/\\$1/g; $s };
+my ($owner, $name) = ($q->($ENV{WT_OWNER}), $q->($ENV{WT_NAME}));
+my @chunks;
+push @chunks, [splice @ask, 0, $ENV{WT_CHUNK} || 50] while @ask;
+my %kid;
+for my $k (0 .. $#chunks) {
+  my $body = "";
+  for my $i (0 .. $#{ $chunks[$k] }) {
+    $body .= " b$i: pullRequests(headRefName: \"" . $q->($chunks[$k][$i]) . "\", first: 5,"
+      . " orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number state isDraft reviewDecision"
+      . " commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }\n";
+  }
+  open(my $f, ">", "$tmp/q-$k.graphql") or next;
+  print $f "query { repository(owner: \"$owner\", name: \"$name\") {\n$body} }\n";
+  close $f;
+  while (keys %kid >= 8) { delete $kid{ waitpid(-1, 0) } }
+  my $pid = fork;
+  next unless defined $pid;
+  if (!$pid) {
+    open(STDOUT, ">", "$tmp/r-$k.json"); open(STDERR, ">", "/dev/null");
+    exec "gh", "api", "graphql", "--hostname", $ENV{WT_HOST}, "-F", "query=\@$tmp/q-$k.graphql";
+    exit 1;
+  }
+  $kid{$pid} = 1;
+}
+while (keys %kid) { my $p = waitpid(-1, 0); last if $p < 0; delete $kid{$p} }
+my $dirty = 0;
+for my $k (0 .. $#chunks) {
+  open(my $f, "<", "$tmp/r-$k.json") or next;
+  my $r = do { local $/; eval { $json->decode(<$f>) } };
+  close $f;
+  my $repo = ref $r eq "HASH" && ref $r->{data} eq "HASH" ? $r->{data}{repository} : undef;
+  next unless ref $repo eq "HASH";
+  for my $i (0 .. $#{ $chunks[$k] }) {
+    my $b = $chunks[$k][$i];
+    my $nodes = ref $repo->{"b$i"} eq "HASH" ? $repo->{"b$i"}{nodes} : undef;
+    next unless ref $nodes eq "ARRAY" && @$nodes;
+    my ($p) = (grep({ $_->{state} eq "OPEN" } @$nodes), @$nodes);
+    my $open = $p->{state} eq "OPEN";
+    my $st = !$open ? lc $p->{state} : $p->{isDraft} ? "draft" : "open";
+    my $rd = $p->{reviewDecision} // "";
+    my $review = !$open ? "" : $rd eq "APPROVED" ? ", approved" : $rd eq "CHANGES_REQUESTED" ? ", changes requested" : "";
+    my $roll = eval { $p->{commits}{nodes}[0]{commit}{statusCheckRollup}{state} } // "";
+    my $checks = !$open || $roll eq "" ? "" : $roll =~ /FAILURE|ERROR/ ? ", checks failing"
+               : $roll =~ /PENDING|EXPECTED/ ? ", checks pending" : ", checks passing";
+    $label{$b} = "#$p->{number} $st$review$checks";
+    if (!$open && defined $head{$b}) { $cache{$b} = [$head{$b}, $label{$b}]; $dirty = 1 }
+  }
+}
+if ($dirty && open(my $c, ">", "$cachef.$$")) {
+  print $c "$_\t$cache{$_}[0]\t$cache{$_}[1]\n" for sort keys %cache;
+  close $c;
+  rename "$cachef.$$", $cachef;
+}
+print "$_\t$label{$_}\n" for sort keys %label;
+'
+
+# pr_index_load for an origin that is not a GitHub https or ssh URL, which gh
+# can still make sense of from the checkout: a `gh pr list` per branch.
+pr_index_load_each() {
+  local root="$1"; shift
   local tmp
   tmp=$(mktemp -d) || return 0
 
@@ -2749,8 +2863,7 @@ pr_index_load() {
     fi
     pr_lookup_branch "$root" "$branch" > "$tmp/$i" &
     i=$((i + 1))
-    # Bash 3.2 has no `wait -n`, so concurrency is capped in batches instead,
-    # to stay clear of GitHub's limits on a repo with many worktrees.
+    # Bash 3.2 has no `wait -n`, so concurrency is capped in batches instead.
     if (( i % 8 == 0 )); then
       wait || true
     fi
