@@ -2056,11 +2056,18 @@ for my $o (@order) {
   my ($origin, $host, $owner, $name) = @$o;
   my $n = $n_of{$origin};
   s/(["\\])/\\$1/g for $owner, $name;
-  open(my $f, ">", "$ENV{WT_TMP}/q-$n.graphql") or next;
-  print $f "query { repository(owner: \"$owner\", name: \"$name\") {\n$q{$origin}} }\n";
-  close $f;
+  # Fifty branches to a query: one query asking for hundreds takes GitHub
+  # longer to answer than several asked side by side.
+  my @lines = split /(?<=\n)/, $q{$origin};
+  my $k = 0;
+  while (my @part = splice @lines, 0, 50) {
+    open(my $f, ">", "$ENV{WT_TMP}/q-$n.$k.graphql") or next;
+    print $f "query { repository(owner: \"$owner\", name: \"$name\") {\n", @part, "} }\n";
+    close $f;
+    print "$n.$k\t$host\n";
+    $k++;
+  }
   print $map "$n\t$origin\n";
-  print "$n\t$host\n";
 }
 '
 
@@ -2089,9 +2096,13 @@ my %prs;
 if (open(my $m, "<", "$ENV{WT_TMP}/map")) {
   while (my $l = <$m>) {
     chomp $l; my ($n, $origin) = split /\t/, $l, 2;
-    open(my $f, "<", "$ENV{WT_TMP}/r-$n.json") or next; local $/;
-    my $r = eval { $json->decode(<$f>) }; close $f;
-    $prs{$origin} = $r->{data}{repository} if ref $r eq "HASH" && ref $r->{data};
+    for my $part (glob("$ENV{WT_TMP}/r-$n.*.json")) {
+      open(my $f, "<", $part) or next; local $/;
+      my $r = eval { $json->decode(<$f>) }; close $f;
+      my $repo = ref $r eq "HASH" && ref $r->{data} eq "HASH" ? $r->{data}{repository} : undef;
+      next unless ref $repo eq "HASH";
+      $prs{$origin}{$_} = $repo->{$_} for keys %$repo;
+    }
   }
 }
 # The open pull request of a branch if there is one, else its most recent.
@@ -2697,9 +2708,9 @@ cmd_status() {
 
   printf '%s\n' "${rows[@]+"${rows[@]}"}" > "$tmp/rows"
 
-  # One GraphQL query per repo, each branch under its own alias, rather than
-  # a `gh pr list` per worktree: with a hundred worktrees that is seconds
-  # instead of half a minute.
+  # GraphQL queries of fifty branches each, every branch under its own alias,
+  # rather than a `gh pr list` per worktree: with a hundred worktrees that is
+  # seconds instead of half a minute.
   if [[ "$no_pr" != "1" ]]; then
     local n host i=0
     while IFS=$'\t' read -r n host; do
