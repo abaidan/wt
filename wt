@@ -25,6 +25,8 @@
 #   wt list --plain           Print the plain `git worktree list` output
 #   wt open [branch]          Same as `wt list`; with a branch, opens it directly
 #   wt rm [branch]            Remove a worktree; with no argument, pick from a list
+#   wt rm --merged            Remove every worktree whose pull request has been
+#                             merged and that has no uncommitted changes
 #   wt status [--json]        Every worktree across all repos, with its pull
 #                             request and what its claude is doing
 #   wt events [--wait]        What those claudes have been doing; --wait blocks
@@ -298,8 +300,14 @@ iterm_session_table() {
 iterm_sessions_in() {
   local dir="$1"
 
+  # A batch removal takes the table once (WT_SESSIONS_SNAPSHOT) rather than
+  # asking iTerm2 again for each of hundreds of worktrees.
   local table
-  if table=$(iterm_session_table) && [[ -n "$table" ]]; then
+  if [[ -n "${WT_SESSIONS_SNAPSHOT+set}" ]]; then
+    table="$WT_SESSIONS_SNAPSHOT"
+    [[ -n "$table" ]] || return 0
+  fi
+  if [[ -n "${table:-}" ]] || { table=$(iterm_session_table) && [[ -n "$table" ]]; }; then
     local id tty tag status
     while IFS="$WT_FS" read -r id tty _ tag status; do
       [[ -n "$id" ]] || continue
@@ -3124,7 +3132,8 @@ worktree_is_registered() {
 }
 
 # Remove one worktree, warning first if it holds uncommitted work, then offer
-# to delete its branch.
+# to delete its branch - or, with WT_RM_BRANCH set to "yes" or "no", do what
+# that says without asking.
 remove_one_worktree() {
   local wt_path="$1" branch="$2"
   local root; root=$(repo_root)
@@ -3212,7 +3221,11 @@ remove_one_worktree() {
 
   if [[ "$branch" != "(detached)" ]] \
      && git -C "$root" show-ref --verify --quiet "refs/heads/$branch"; then
-    read -r -p "Delete local branch '$branch' too? [y/N] " yn || yn="n"
+    case "${WT_RM_BRANCH:-}" in
+      yes) yn="y" ;;
+      no)  yn="n" ;;
+      *)   read -r -p "Delete local branch '$branch' too? [y/N] " yn || yn="n" ;;
+    esac
     if [[ "$yn" =~ ^[Yy]$ ]]; then
       git -C "$root" branch -D "$branch"
     fi
@@ -3221,6 +3234,11 @@ remove_one_worktree() {
 
 cmd_rm() {
   local root; root=$(repo_root)
+
+  if [[ "${1:-}" == "--merged" ]]; then
+    rm_merged "$root"
+    return
+  fi
 
   # Explicit branch name: remove it directly, no menu.
   if [[ -n "${1:-}" ]]; then
@@ -3251,6 +3269,80 @@ cmd_rm() {
     fi
     echo
   done
+}
+
+# `wt rm --merged`: remove, after one question, every linked worktree whose
+# pull request has been merged and that has no uncommitted changes - the
+# worktrees whose removal loses nothing. Not the one you are standing in. The
+# local branches go too only if a second question says so: a branch merged by
+# squashing can carry commits made after it landed.
+rm_merged() {
+  local root="$1"
+  local -a paths=() branches=()
+  local path branch
+  while IFS=$'\t' read -r path branch; do
+    [[ -n "$path" ]] || continue
+    paths[${#paths[@]}]="$path"
+    branches[${#branches[@]}]="$branch"
+  done < <(list_worktrees "$root" 0)
+  (( ${#paths[@]} > 0 )) || die "no linked worktrees for this repo"
+
+  pr_index_load "$root" ${branches[@]+"${branches[@]}"}
+  [[ -n "$WT_PR_INDEX" ]] || die "could not get the pull requests from GitHub (is gh logged in?)"
+
+  local here; here=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  local -a cand=()
+  local i pr
+  for i in "${!paths[@]}"; do
+    [[ "${paths[$i]}" != "$here" ]] || continue
+    pr=$(pr_label_for_branch "${branches[$i]}")
+    [[ "$pr" == *merged ]] || continue
+    cand[${#cand[@]}]="$i"
+  done
+  if (( ${#cand[@]} == 0 )); then
+    echo "No worktrees with a merged pull request."
+    return 0
+  fi
+
+  echo "Checking ${#cand[@]} worktrees with a merged pull request for uncommitted changes..." >&2
+  local dirty
+  dirty=$(for i in "${cand[@]}"; do printf '%s\n' "${paths[$i]}"; done | dirty_worktrees)
+  local -a go=()
+  local kept=0
+  for i in "${cand[@]}"; do
+    if grep -Fxq -- "${paths[$i]}" <<< "$dirty"; then
+      kept=$((kept + 1))
+    else
+      go[${#go[@]}]="$i"
+    fi
+  done
+
+  echo
+  for i in ${go[@]+"${go[@]}"}; do
+    printf '  %-*s %s\n' 48 "${branches[$i]}" "$(pr_mark "$(pr_label_for_branch "${branches[$i]}")")"
+  done
+  (( kept == 0 )) || echo "  (keeping $kept with uncommitted changes)"
+  if (( ${#go[@]} == 0 )); then
+    echo "Nothing to remove."
+    return 0
+  fi
+  echo
+
+  local yn
+  read -r -p "Remove these ${#go[@]} worktrees? [y/N] " yn || yn="n"
+  [[ "$yn" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
+  read -r -p "Delete their local branches too? [y/N] " yn || yn="n"
+  local del=no
+  [[ ! "$yn" =~ ^[Yy]$ ]] || del=yes
+
+  local snapshot; snapshot=$(iterm_session_table 2>/dev/null || true)
+  for i in "${go[@]}"; do
+    echo
+    WT_RM_BRANCH="$del" WT_SESSIONS_SNAPSHOT="$snapshot" \
+      remove_one_worktree "${paths[$i]}" "${branches[$i]}"
+  done
+  echo
+  echo "Done."
 }
 
 # One pass of the `wt rm` picker: pick, remove. Returns non-zero when the user
@@ -3960,6 +4052,8 @@ Usage:
                           worktrees whose pull request has landed)
   wt open [branch]        Same as "wt list"; with a branch, opens it directly
   wt rm [branch]          Remove a worktree; with no argument, pick from a list
+  wt rm --merged          Remove every worktree whose pull request has been
+                          merged and that has no uncommitted changes (asks first)
   wt status [--json] [--no-pr]
                           Every worktree across all repos under WT_ROOT, with
                           its pull request, its issue or ticket, and what its

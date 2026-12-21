@@ -318,6 +318,7 @@ to an existing tab the same way.
 ```sh
 wt rm                   # pick one or more (tab marks several)
 wt rm 1234-some-branch  # remove that one directly
+wt rm --merged          # remove every worktree whose pull request has merged
 ```
 
 The picker carries the same pull request labels as `wt list`, which is usually
@@ -325,8 +326,16 @@ what you want to know before deleting anything: a green `[✓ PR #1201 merged]`
 is safe to clear away, a `[PR #1240 open, checks failing]` probably isn't.
 `wt rm <branch>` prints the branch's pull request before it removes anything.
 
-The quickest way to clear out finished work is therefore `wt rm`, type
-`merged`, then <kbd>Tab</kbd> through what's left and press <kbd>Enter</kbd>.
+To clear out all finished work at once, use `wt rm --merged`. It lists every
+worktree whose pull request has merged and that has no uncommitted changes,
+asks once, and removes them. A second question decides whether their local
+branches go too. Answer no if you might have committed to a branch after it
+was squash-merged. Worktrees with changes are kept and counted, and the one
+you're standing in is skipped. Every worktree slows the picker and `wt status`
+down a little, so clearing them out keeps both fast.
+
+To pick by hand instead, run `wt rm`, type `merged`, then <kbd>Tab</kbd>
+through what's left and press <kbd>Enter</kbd>.
 
 Selecting is the decision: there is no extra "Proceed?" step, so what you pick
 is removed straight away. It then asks per worktree whether to delete the local
